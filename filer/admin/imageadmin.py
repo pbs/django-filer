@@ -106,9 +106,9 @@ class ImageAdmin(FileAdmin):
 
 
 if FILER_IMAGE_MODEL == 'filer.Image':
-    extra_main_fields = ('author', 'default_alt_text', 'default_caption',)
+    extra_main_fields = ('author', 'default_alt_text', 'default_caption', 'default_credit',)
 else:
-    extra_main_fields = ('default_alt_text', 'default_caption',)
+    extra_main_fields = ('default_alt_text', 'default_caption', 'default_credit',)
 
 ImageAdmin.fieldsets = ImageAdmin.build_fieldsets(
     extra_main_fields=extra_main_fields,

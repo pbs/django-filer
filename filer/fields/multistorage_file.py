@@ -10,6 +10,7 @@ from easy_thumbnails import fields as easy_thumbnails_fields
 from easy_thumbnails import files as easy_thumbnails_files
 
 from .. import settings as filer_settings
+from ..utils.cdn import get_cdn_url
 from ..utils.filer_easy_thumbnails import ThumbnailerNameMixin
 
 
@@ -65,6 +66,21 @@ class MultiStorageFileDescriptor(FileDescriptor):
                 getattr(instance, callback_attr)()
 
 
+class CdnAwareThumbnailFile:
+    """PBS: expose CDN urls for thumbnails."""
+
+    def __init__(self, thumbnail_file, filer_file):
+        self._thumbnail_file = thumbnail_file
+        self._filer_file = filer_file
+
+    def __getattr__(self, attr_name):
+        return getattr(self._thumbnail_file, attr_name)
+
+    @property
+    def url(self):
+        return get_cdn_url(self._filer_file, self._thumbnail_file.url)
+
+
 class MultiStorageFieldFile(ThumbnailerNameMixin,
                             easy_thumbnails_files.ThumbnailerFieldFile):
     def __init__(self, instance, field, name):
@@ -115,11 +131,30 @@ class MultiStorageFieldFile(ThumbnailerNameMixin,
         else:
             return self.thumbnail_options['private'].get('base_dir', '')
 
+    def _in_trash(self):
+        return hasattr(self.instance, 'is_in_trash') and self.instance.is_in_trash()
+
+    @property
+    def url(self):
+        # PBS: trashed files have no public url (their storage key is under
+        # the trash prefix); everything else goes through the CDN wrapper.
+        if self._in_trash():
+            return ''
+        return get_cdn_url(self.instance, super().url)
+
     def get_thumbnail(self, thumbnail_options, save=True, generate=None):
         # PBS: prevent thumbnail generation for soft-deleted (trashed) files
-        if hasattr(self.instance, 'is_in_trash') and self.instance.is_in_trash():
+        if self._in_trash():
             return None
-        return super().get_thumbnail(thumbnail_options, save=save, generate=generate)
+        thumbnail = super().get_thumbnail(thumbnail_options, save=save, generate=generate)
+        if thumbnail is None:
+            return None
+        return CdnAwareThumbnailFile(thumbnail, self.instance)
+
+    def get_thumbnails(self, *args, **kwargs):
+        if self._in_trash():
+            return []
+        return super().get_thumbnails(*args, **kwargs)
 
     def save(self, name, content, save=True):
         content.seek(0)  # Ensure we upload the whole file

@@ -580,43 +580,38 @@ class Folder(models.Model, mixins.IconsMixin):
     def quoted_logical_path(self):
         return quote(self.pretty_logical_path)
 
-    # Upstream permission methods
-    def has_edit_permission(self, request):
-        return request.user.has_perm("filer.change_folder") and self.has_generic_permission(request, 'edit')
-
+    # Upstream-style permission API (``request`` based), mapped onto the PBS
+    # role/site rules. The upstream ``FolderPermission`` table is deliberately
+    # NOT consulted: PBS never populated it, so using it would deny everything
+    # to non-superusers (FILER_ENABLE_PERMISSIONS only toggles upstream UI).
     def has_read_permission(self, request):
-        return self.has_generic_permission(request, 'read')
+        # PBS never restricted reads (listing visibility is handled by the
+        # site-based ``folders_available`` / ``files_available`` filters).
+        return True
 
-    def has_add_children_permission(self, request):
-        return request.user.has_perm("filer.change_folder") and self.has_generic_permission(request, 'add_children')
-
-    def has_generic_permission(self, request, permission_type):
+    def has_edit_permission(self, request):
         user = request.user
         if not user.is_authenticated:
             return False
-        elif user.is_superuser:
-            return True
-        elif user == self.owner:
-            return True
-        else:
-            if not hasattr(self, "permission_cache") or\
-               permission_type not in self.permission_cache or \
-               request.user.pk != self.permission_cache['user'].pk:
-                if not hasattr(self, "permission_cache") or request.user.pk != self.permission_cache['user'].pk:
-                    self.permission_cache = {
-                        'user': request.user,
-                    }
-                func = getattr(FolderPermission.objects,
-                               "get_%s_id_list" % permission_type)
-                permission = func(user)
-                if permission == "All":
-                    self.permission_cache[permission_type] = True
-                    self.permission_cache['read'] = True
-                    self.permission_cache['edit'] = True
-                    self.permission_cache['add_children'] = True
-                else:
-                    self.permission_cache[permission_type] = self.id in permission
-            return self.permission_cache[permission_type]
+        return user.is_superuser or self.has_change_permission(user)
+
+    def has_add_children_permission(self, request):
+        """Can ``request.user`` put files/folders inside this folder?"""
+        from ..admin.tools import is_valid_destination
+        user = request.user
+        if not user.is_authenticated:
+            return False
+        if user.is_superuser:
+            # superusers may upload anywhere except core/read-only folders
+            return not self.is_readonly_for_user(user)
+        return is_valid_destination(request, self)
+
+    def has_generic_permission(self, request, permission_type):
+        return {
+            'read': self.has_read_permission,
+            'edit': self.has_edit_permission,
+            'add_children': self.has_add_children_permission,
+        }[permission_type](request)
 
     def get_admin_change_url(self):
         return reverse('admin:filer_folder_change', args=(self.id,))

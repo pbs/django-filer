@@ -119,7 +119,7 @@ class Command(BaseCommand):
             for filename in files:
                 actual_path = os.path.join(prefix, filename)
                 relfilename = os.path.join(label_prefix, filename)
-                if not File.objects.filter(file=actual_path).exists():
+                if not File.all_objects.filter(file=actual_path).exists():
                     if options['delete_orphans']:
                         storage.delete(actual_path)
                         message = f"Deleted orphaned file '{relfilename}'"

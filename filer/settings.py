@@ -38,7 +38,7 @@ FILER_ENABLE_PERMISSIONS = getattr(settings, 'FILER_ENABLE_PERMISSIONS', False)
 FILER_ALLOW_REGULAR_USERS_TO_ADD_ROOT_FOLDERS = getattr(settings, 'FILER_ALLOW_REGULAR_USERS_TO_ADD_ROOT_FOLDERS', False)
 FILER_IS_PUBLIC_DEFAULT = getattr(settings, 'FILER_IS_PUBLIC_DEFAULT', True)
 
-FILER_PAGINATE_BY = getattr(settings, 'FILER_PAGINATE_BY', 100)
+FILER_PAGINATE_BY = getattr(settings, 'FILER_PAGINATE_BY', 20)  # PBS default
 
 if hasattr(settings, "FILER_ADMIN_ICON_SIZES"):
     logger.warning("FILER_ADMIN_ICON_SIZES is deprecated and will be removed in the future.")
@@ -305,7 +305,7 @@ FILER_FOLDER_ADMIN_LIST_TYPE_SWITCHER_SETTINGS = {
 }
 
 IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.gif', '.webp']
-IMAGE_MIME_TYPES = ['gif', 'jpeg', 'png', 'x-png', 'svg+xml', 'webp']
+IMAGE_MIME_TYPES = ['gif', 'jpeg', 'png', 'x-png', 'svg+xml', 'webp', 'x-icon', 'vnd.microsoft.icon']
 
 FILE_VALIDATORS = {
     "text/html": ["filer.validation.deny_html"],

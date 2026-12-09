@@ -61,7 +61,7 @@ class BaseImage(File):
     }
     file_type = 'Image'
     _icon = "image"
-    _filename_extensions = ['.jpg', '.jpeg', '.png', '.gif', '.svg', '.webp']
+    _filename_extensions = ['.jpg', '.jpeg', '.png', '.gif', '.ico', '.svg', '.webp']
 
     _height = models.FloatField(
         null=True,
@@ -76,26 +76,28 @@ class BaseImage(File):
     _transparent = models.BooleanField(
         null=False,
         default=False,
+        db_default=False,  # rolling-deploy safe: old app instances omit this column
     )
 
-    default_alt_text = models.CharField(
+    # PBS (BEN-2687): TextField, no length limit. Do not revert to CharField.
+    default_alt_text = models.TextField(
         _("default alt text"),
-        max_length=255,
         blank=True,
         null=True,
     )
 
-    default_caption = models.CharField(
+    default_caption = models.TextField(
         _("default caption"),
-        max_length=255,
         blank=True,
         null=True,
     )
 
+    # Stays nullable: old app instances insert NULL during a rolling deploy.
     subject_location = models.CharField(
         _("subject location"),
         max_length=64,
         blank=True,
+        null=True,
         default='',
     )
 
@@ -220,32 +222,6 @@ class BaseImage(File):
             return get_exif_for_file(self.file)
         except Exception:
             return {}
-
-    def has_edit_permission(self, request):
-        return self.has_generic_permission(request, 'edit')
-
-    def has_read_permission(self, request):
-        return self.has_generic_permission(request, 'read')
-
-    def has_add_children_permission(self, request):
-        return self.has_generic_permission(request, 'add_children')
-
-    def has_generic_permission(self, request, permission_type):
-        """
-        Return true if the current user has permission on this
-        image. Return the string 'ALL' if the user has all rights.
-        """
-        user = request.user
-        if not user.is_authenticated:
-            return False
-        elif user.is_superuser:
-            return True
-        elif user == self.owner:
-            return True
-        elif self.folder:
-            return self.folder.has_generic_permission(request, permission_type)
-        else:
-            return False
 
     @property
     def label(self):

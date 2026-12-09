@@ -1,3 +1,4 @@
+{% load i18n %}
 <script type="text/javascript">
 function initNewFolderDialog() {
     var handleCancel = function() {
@@ -13,7 +14,7 @@ function initNewFolderDialog() {
         alert({% trans "Folder name already taken." noop %});
     }
     var myButtons = [    { text: "{% trans "Submit" %}", handler: handleSubmit, isDefault: true },
-                        { text: "{% tans "Cancel" %}", handler: handleCancel} ];
+                        { text: "{% trans "Cancel" %}", handler: handleCancel} ];
     YAHOO.log("starting dialog load");
     var newFolderDialog = new YAHOO.widget.Dialog("newFolderDialog", {hideaftersubmit: false});
     newFolderDialog.cfg.queueProperty("buttons", myButtons);

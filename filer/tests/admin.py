@@ -243,11 +243,11 @@ class FilerClipboardAdminUrlsTests(TestCase):
         self.assertEqual(Image.objects.count(), 1)
         self.assertEqual(Image.objects.all()[0].original_filename,
                          self.image_name)
-        self.assertEqual(Clipboard.objects.count(), 1)
-        clip = Clipboard.objects.get(id=1) # there is(or should be) just one clipboard
-        self.assertEqual(clip.files.count(), 1)
-        # upload the same file again with a fresh file handle.
-        # The stale clipboard entry should be replaced, not rejected.
+        # uploads no longer touch the clipboard
+        self.assertEqual(Clipboard.objects.count(), 0)
+        # uploading the same name into the same folder is rejected and must
+        # not delete or replace the existing file
+        existing_pk = Image.objects.get().pk
         file_obj2 = dj_files.File(open(self.filename, 'rb'))
         response = self.client.post(
             reverse('admin:filer-ajax_upload'), {
@@ -256,9 +256,23 @@ class FilerClipboardAdminUrlsTests(TestCase):
             'jsessionid': self.client.session.session_key, },
             **extra_headers
         )
+        self.assertIn('error', response.content.decode())
         self.assertEqual(Image.objects.count(), 1)
-        self.assertNotIn('error', response.content.decode())
-        self.assertEqual(clip.files.count(), 1)
+        self.assertEqual(Image.objects.get().pk, existing_pk)
+
+    def test_same_filename_in_other_folder_keeps_existing_file(self):
+        folder_a = Folder.objects.create(name='a')
+        folder_b = Folder.objects.create(name='b')
+        for folder in (folder_a, folder_b):
+            with open(self.filename, 'rb') as fh:
+                response = self.client.post(
+                    reverse('admin:filer-ajax_upload', args=(folder.pk,)),
+                    {'Filename': self.image_name, 'Filedata': dj_files.File(fh)},
+                )
+            self.assertNotIn('error', response.content.decode())
+        self.assertEqual(Image.objects.count(), 2)
+        self.assertEqual(Image.objects.filter(folder=folder_a).count(), 1)
+        self.assertEqual(Image.objects.filter(folder=folder_b).count(), 1)
 
     def test_filer_ajax_upload_file(self):
         self.assertEqual(Image.objects.count(), 0)

@@ -220,6 +220,13 @@ class FileAdmin(PrimitivePermissionAwareModelAdmin):
             return False
         return super().has_view_permission(request, obj)
 
+    def has_delete_permission(self, request, obj=None):
+        # PBS: core/readonly folders and site roles (File.has_delete_permission)
+        # must be honoured; upstream would reuse the change permission.
+        if not obj:
+            return False
+        return obj.has_delete_permission(request.user)
+
     def get_model_perms(self, request):
         return {
             'add': False,

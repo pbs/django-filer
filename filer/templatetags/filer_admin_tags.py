@@ -28,6 +28,12 @@ register = Library()
 assignment_tag = getattr(register, 'assignment_tag', register.simple_tag)
 
 
+@register.simple_tag
+def admin_js_base():
+    """PBS: base URL of Django admin's bundled jQuery (used by trash restore)."""
+    return static('admin/js/vendor/jquery/')
+
+
 def filer_actions(context):
     """
     Track the number of times the action field has been rendered on the page,

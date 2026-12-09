@@ -230,6 +230,7 @@ class File(PolymorphicModel, mixins.IconsMixin):
         help_text="MIME type of uploaded content",
         validators=[mimetype_validator],
         default='application/octet-stream',
+        db_default='application/octet-stream',  # rolling-deploy safe
     )
 
     # PBS-specific: restricted field
@@ -579,6 +580,9 @@ class File(PolymorphicModel, mixins.IconsMixin):
             File.objects.filter(pk=self.pk).update(
                 deleted_at=deletion_time, file=new_location)
             self.deleted_at = deletion_time
+            # only the storage key changed: don't re-read (download) the
+            # file to recompute size/sha1/mime type
+            self._file_data_changed_hint = False
             self.file = new_location
         # Invalidate cache for the folder this file was in
         invalidate_folder_listing_cache_for_file(self)
@@ -737,28 +741,25 @@ class File(PolymorphicModel, mixins.IconsMixin):
         full_path = '{}{}{}'.format(directory_path, os.sep, self.actual_name)
         return full_path
 
-    # Upstream: permission methods
-    def has_edit_permission(self, request):
-        return request.user.has_perm("filer.change_file") and self.has_generic_permission(request, 'edit')
-
+    # Upstream-style permission API mapped onto PBS role/site rules (see Folder).
     def has_read_permission(self, request):
-        return self.has_generic_permission(request, 'read')
+        return True
 
-    def has_add_children_permission(self, request):
-        return request.user.has_perm("filer.add_file") and self.has_generic_permission(request, 'add_children')
-
-    def has_generic_permission(self, request, permission_type):
+    def has_edit_permission(self, request):
         user = request.user
         if not user.is_authenticated:
             return False
-        elif user.is_superuser:
-            return True
-        elif user == self.owner:
-            return True
-        elif self.folder:
-            return self.folder.has_generic_permission(request, permission_type)
-        else:
-            return False
+        return user.is_superuser or self.has_change_permission(user)
+
+    def has_add_children_permission(self, request):
+        return False
+
+    def has_generic_permission(self, request, permission_type):
+        return {
+            'read': self.has_read_permission,
+            'edit': self.has_edit_permission,
+            'add_children': self.has_add_children_permission,
+        }[permission_type](request)
 
     def get_admin_url(self, action):
         return reverse(

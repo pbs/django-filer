@@ -101,6 +101,14 @@ def make_folder(request, folder_id=None):
     return TemplateResponse(request, 'admin/filer/folder/new_folder_form.html', context)
 
 
+def _get_own_clipboard(request):
+    """Only ever act on the requesting user's own clipboard (no IDOR)."""
+    try:
+        return Clipboard.objects.get(id=request.POST.get('clipboard_id'), user=request.user)
+    except (Clipboard.DoesNotExist, ValueError, TypeError):
+        raise PermissionDenied
+
+
 @login_required
 def paste_clipboard_to_folder(request):
 
@@ -114,7 +122,7 @@ def paste_clipboard_to_folder(request):
             raise PermissionDenied
         if not is_valid_destination(request, folder):
             raise PermissionDenied
-        clipboard = Clipboard.objects.get(id=request.POST.get('clipboard_id'))
+        clipboard = _get_own_clipboard(request)
         files_moved = tools.move_files_from_clipboard_to_folder(request, clipboard, folder)
         tools.discard_clipboard_files(clipboard, files_moved)
     redirect = request.GET.get('redirect_to', '')
@@ -131,7 +139,7 @@ def paste_clipboard_to_folder(request):
 @login_required
 def discard_clipboard(request):
     if request.method == 'POST':
-        clipboard = Clipboard.objects.get(id=request.POST.get('clipboard_id'))
+        clipboard = _get_own_clipboard(request)
         tools.discard_clipboard(clipboard)
     return HttpResponseRedirect(
         '{}{}'.format(
@@ -145,8 +153,8 @@ def discard_clipboard(request):
 def delete_clipboard(request):
 
     if request.method == 'POST':
-        clipboard = Clipboard.objects.get(id=request.POST.get('clipboard_id'))
-        tools.delete_clipboard(clipboard)
+        clipboard = _get_own_clipboard(request)
+        tools.delete_clipboard(clipboard, request.user)
     return HttpResponseRedirect(
         '{}{}'.format(
             request.POST.get('redirect_to', ''),

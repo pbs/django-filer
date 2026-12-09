@@ -21,6 +21,7 @@ NO_FOLDER_ERROR = _("Can't find folder to upload. Please refresh and try again")
 NO_PERMISSIONS_FOR_FOLDER = _(
     "Can't use this folder, Permission Denied. Please select another folder."
 )
+ALREADY_EXISTS = _("File '{}' already exists in this folder.")
 
 
 Image = load_model(filer_settings.FILER_IMAGE_MODEL)
@@ -120,18 +121,14 @@ def ajax_upload(request, folder_id=None):
         mime_type = guessed_type
 
 
-    # Get clipboard
-    clipboard = Clipboard.objects.get_or_create(user=request.user)[0]
-
-    # Remove any stale clipboard entries with the same filename
-    # (e.g. from previous failed upload attempts) to allow re-upload
-    existing_in_clipboard = clipboard.files.filter(original_filename=filename)
-    if existing_in_clipboard.exists():
-        # Get the actual file pks before clearing the M2M
-        stale_file_pks = list(existing_in_clipboard.values_list('pk', flat=True))
-        ClipboardItem.objects.filter(clipboard=clipboard, file_id__in=stale_file_pks).delete()
-        from ..models import File as FilerFile
-        FilerFile.objects.filter(pk__in=stale_file_pks).delete()
+    # Uploads go straight into the destination folder; the clipboard is
+    # deprecated (upstream django-filer 3.x no longer uses it here).
+    # Reject duplicates in that folder instead of deleting the existing file.
+    from ..models import File as FilerFile
+    if FilerFile.objects.filter(folder=folder, original_filename=filename).exists():
+        error = ALREADY_EXISTS.format(filename)
+        messages.error(request, error)
+        return JsonResponse({'error': error})
 
     # find the file type
     for filer_class in filer_settings.FILER_FILE_MODELS:
@@ -162,10 +159,6 @@ def ajax_upload(request, folder_id=None):
         except Exception as error:
             messages.error(request, str(error))
             return JsonResponse({'error': str(error)})
-        clipboard_item = ClipboardItem(
-            clipboard=clipboard, file=file_obj)
-        clipboard_item.save()
-
         try:
             thumbnail = None
             data = {

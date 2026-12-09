@@ -173,6 +173,42 @@ def folders_available(current_site, user, folders_qs):
     return folders_qs.filter(visible).distinct()
 
 
+def files_available(current_site, user, files_qs):
+    """
+    Returns a queryset with files that current user can see:
+        * core folder files
+        * shared folder files
+        * unfiled files
+        * only site folder files with sites available to the user
+        * site admins can also see site folder files with no site assigned
+
+    * current_site param is passed only with cms plugin change form so this
+        will restrict visible files/folder for the ones that belong to that
+        site for all users, even superusers
+    """
+    from ..utils.cms_roles import has_admin_role
+
+    if user.is_superuser and not current_site:
+        return files_qs.distinct()
+
+    available_sites = _filter_available_sites(current_site, user)
+
+    sites_q = Q(Q(folder__folder_type=Folder.CORE_FOLDER) |
+                Q(folder__site__in=available_sites) |
+                Q(folder__shared__in=available_sites))
+
+    if not current_site:
+        sites_q |= Q(folder__isnull=True)
+        if (getattr(django_settings, 'FILER_INCLUDE_SITELESS_FOLDERS', True) and
+                has_admin_role(user)):
+            sites_q |= Q(folder__site__isnull=True)
+    else:
+        # never show unfiled in popup
+        sites_q &= Q(folder__isnull=False)
+
+    return files_qs.filter(sites_q).distinct()
+
+
 def has_multi_file_action_permission(request, files, folders):
     """PBS: Check permissions for multi-file actions (move/copy/delete)."""
     from ..utils.cms_roles import (

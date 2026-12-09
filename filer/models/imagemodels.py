@@ -67,6 +67,14 @@ class Image(BaseImage):
         super().clean()
 
     def save(self, *args, **kwargs):
+        # PBS: the credit limit must hold for every save path, not only forms
+        # (this model no longer calls full_clean() on save).
+        if self.default_credit:
+            self.default_credit = self.default_credit.strip()
+        if len(self.default_credit or '') > 30:
+            raise ValidationError(
+                "Ensure default credit text has at most 30 characters ("
+                "%s characters found)." % len(self.default_credit))
         if self.date_taken is None:
             try:
                 exif_date = self.exif.get('DateTimeOriginal', None)

@@ -14,10 +14,10 @@ from django.contrib.admin import helpers
 from django.contrib.admin.utils import capfirst, quote, unquote
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.paginator import EmptyPage, PageNotAnInteger, Paginator
-from django.db import models, router
+from django.db import IntegrityError, models, router
 from django.db.models import Case, F, OuterRef, Subquery, When
 from django.db.models.functions import Coalesce, Lower
-from django.http import HttpResponse, HttpResponseRedirect, JsonResponse
+from django.http import Http404, HttpResponse, HttpResponseRedirect, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
@@ -47,7 +47,7 @@ from .common_admin import FolderPermissionModelAdmin
 from .tools import (
     AdminContext, admin_url_params_encoded, check_files_edit_permissions, check_files_read_permissions,
     check_folder_edit_permissions, check_folder_read_permissions, get_directory_listing_type,
-    has_multi_file_action_permission, popup_status,
+    files_available, folders_available, has_multi_file_action_permission, is_valid_destination, popup_status,
     userperms_for_request,
 )
 
@@ -72,10 +72,20 @@ class FolderAdmin(FolderPermissionModelAdmin):
     search_fields = ['name']
     autocomplete_fields = ['owner']
     save_as = True  # see ImageAdmin
-    actions = ['delete_files_or_folders', 'move_files_and_folders',
-               'copy_files_and_folders', 'resize_images', 'rename_files',
-               'extract_files',
-               'enable_restriction', 'disable_restriction']
+    # PBS: rename, resize and set-public/private are intentionally not
+    # available (resize overwrites originals, rename moves storage).
+    actions_affecting_position = [
+        'delete_files_or_folders',
+        'move_files_and_folders',
+    ]
+    actions_restrictions = [
+        'disable_restriction',
+        'enable_restriction',
+    ] if getattr(django_settings, 'FILER_ENABLE_RESTRICTION_ACTIONS', True) else []
+    actions = actions_restrictions + [
+        'copy_files_and_folders',
+        'extract_files',
+    ] + actions_affecting_position
 
     if DJANGO_VERSION >= (5, 2):
         directory_listing_template = 'admin/filer/folder/directory_listing.html'
@@ -277,11 +287,13 @@ class FolderAdmin(FolderPermissionModelAdmin):
         try:
             obj = self.get_queryset(request).get(pk=unquote(object_id))
             parent_folder = obj.parent
-        except self.model.DoesNotExist:
-            parent_folder = None
+        except (self.model.DoesNotExist, ValueError):
+            raise Http404(_("Folder with ID \"%(key)s\" doesn't exist.") % {'key': escape(object_id)})
+
+        request.current_dir_list_folder = parent_folder or FolderRoot()
 
         # PBS: block deletion of core folders
-        if obj and not self.has_delete_permission(request, obj):
+        if not self.has_delete_permission(request, obj):
             from django.http import HttpResponseForbidden
             return HttpResponseForbidden("Permission denied")
 
@@ -377,6 +389,9 @@ class FolderAdmin(FolderPermissionModelAdmin):
             folder = FolderRoot()
         else:
             folder = get_object_or_404(self.get_queryset(request), id=folder_id)
+            if not self.can_view_folder_content(request, folder):
+                raise PermissionDenied
+        request.current_dir_list_folder = folder
         request.session['filer_last_folder_id'] = folder_id
 
         list_type = get_directory_listing_type(request) or settings.FILER_FOLDER_ADMIN_DEFAULT_LIST_TYPE
@@ -388,17 +403,6 @@ class FolderAdmin(FolderPermissionModelAdmin):
             # Prefetch thumbnails for thumbnail view
             size = f"{FILER_THUMBNAIL_ICON_SIZE}x{FILER_THUMBNAIL_ICON_SIZE}"
             size_x2 = f"{2 * FILER_THUMBNAIL_ICON_SIZE}x{2 * FILER_THUMBNAIL_ICON_SIZE}"
-
-        # Check actions to see if any are available on this changelist
-        actions = self.get_actions(request)
-
-        # Remove action checkboxes if there aren't any actions available.
-        list_display = list(self.list_display)
-        if not actions:
-            try:
-                list_display.remove('action_checkbox')
-            except ValueError:
-                pass
 
         # search
         q = request.GET.get('q')
@@ -412,6 +416,18 @@ class FolderAdmin(FolderPermissionModelAdmin):
         # Limit search results to current folder.
         limit_search_to_folder = request.GET.get('limit_search_to_folder',
                                                  False) in (True, 'on')
+
+        # Check actions to see if any are available on this changelist.
+        # No actions in search view: there is no way to detect the current folder.
+        actions = {} if search_terms else self.get_actions(request)
+
+        # Remove action checkboxes if there aren't any actions available.
+        list_display = list(self.list_display)
+        if not actions:
+            try:
+                list_display.remove('action_checkbox')
+            except ValueError:
+                pass
 
         if len(search_terms) > 0:
             if folder and limit_search_to_folder and not folder.is_root:
@@ -462,19 +478,11 @@ class FolderAdmin(FolderPermissionModelAdmin):
         else:
             virtual_items = []
 
-        perms = FolderPermission.objects.get_read_id_list(request.user)
-        if perms != 'All':
-            file_qs = file_qs.filter(
-                models.Q(folder__id__in=perms)
-                | models.Q(folder_id__isnull=True)
-                | models.Q(owner=request.user)
-            )
-            folder_qs = folder_qs.filter(models.Q(id__in=perms) | models.Q(owner=request.user))
-            root_exclude_kwargs = {'parent__isnull': False, 'parent__id__in': perms}
-        else:
-            root_exclude_kwargs = {'parent__isnull': False}
-        if folder.is_root:
-            folder_qs = folder_qs.exclude(**root_exclude_kwargs)
+        # PBS: visibility is site based (the upstream FolderPermission table
+        # is not used).
+        current_site = request.GET.get('current_site', None)
+        file_qs = files_available(current_site, request.user, file_qs)
+        folder_qs = folders_available(current_site, request.user, folder_qs)
 
         # Annotate thumbnail status
         thumbnail_qs = (
@@ -721,18 +729,48 @@ class FolderAdmin(FolderPermissionModelAdmin):
             return None
 
     def get_actions(self, request):
-        if settings.FILER_ENABLE_PERMISSIONS:
-            actions = OrderedDict()
-            actions['files_set_public'] = self.get_action('files_set_public')
-            actions['files_set_private'] = self.get_action('files_set_private')
-            actions.update(super().get_actions(request))
-        else:
-            actions = super().get_actions(request)
+        actions = super().get_actions(request)
 
-        if 'delete_selected' in actions:
-            del actions['delete_selected']
+        def pop_actions(*actions_to_remove):
+            for action in actions_to_remove:
+                actions.pop(action, None)
+
+        pop_actions('delete_selected')
+
+        if not self.has_delete_permission(request, None):
+            pop_actions(*self.actions_affecting_position)
+
+        current_folder = getattr(request, 'current_dir_list_folder', None)
+        if not current_folder:
+            return actions
+
+        if current_folder.is_root:
+            pop_actions('extract_files')
+
+        if not isinstance(current_folder, Folder):
+            # virtual folders
+            pop_actions('enable_restriction', 'disable_restriction')
+            if not current_folder.is_root:
+                # unsorted / missing-data images
+                pop_actions('copy_files_and_folders')
+            return actions
+
+        if current_folder.is_readonly_for_user(request.user):
+            return {}
+
+        # restriction actions apply to descendants, not to the current folder
+        if not (current_folder.can_change_restricted(request.user) and
+                not current_folder.restricted):
+            pop_actions('enable_restriction', 'disable_restriction')
+
+        if actions and current_folder.is_restricted_for_user(request.user):
+            # allow only copy
+            if 'copy_files_and_folders' in actions:
+                return {'copy_files_and_folders':
+                        actions['copy_files_and_folders']}
+            return {}
+
         return actions
-
 
     def files_set_public_or_private(self, request, set_public, files_queryset,
                                     folders_queryset):
@@ -858,6 +896,8 @@ class FolderAdmin(FolderPermissionModelAdmin):
                     folder_ids.add(folder.id)
                     folder_ids.update(folder.get_descendants_ids())
                 qs = File.objects.filter(folder__in=folder_ids)
+                # PBS (BEN-1899): report everything removed, recursively
+                total_count = n + qs.count() + len(folder_ids) - folders_queryset.count()
                 self.log_deletions(request, qs)
                 # Still need to delete files individually (not only the database entries)
                 for f in qs:
@@ -866,7 +906,7 @@ class FolderAdmin(FolderPermissionModelAdmin):
                 self.log_deletions(request, folders_queryset)
                 for folder in folders_queryset:
                     folder.delete()
-                self.message_user(request, _("Successfully deleted %(count)d files and/or folders.") % {"count": n, })
+                self.message_user(request, _("Successfully deleted %(count)d files and/or folders.") % {"count": total_count, })
             # Return None to display the change list page again.
             return None
 
@@ -1070,6 +1110,11 @@ class FolderAdmin(FolderPermissionModelAdmin):
         opts = self.model._meta
         app_label = opts.app_label
 
+        if not has_multi_file_action_permission(request, files_queryset, folders_queryset):
+            messages.error(request, _("You are not allowed to move some of the "
+                                      "files and folders you selected."))
+            return
+
         # PBS: prevent moving root folders
         if folders_queryset.filter(parent=None).exists():
             messages.error(request, "To prevent potential problems, users "
@@ -1088,12 +1133,13 @@ class FolderAdmin(FolderPermissionModelAdmin):
                 destination = self.get_queryset(request).get(pk=request.POST.get('destination'))
             except self.model.DoesNotExist:
                 raise PermissionDenied
-            if not self._validate_destination(request, destination, folders_queryset, current_folder):
-                raise PermissionDenied
-
             # PBS: validate destination is not a core folder
             if destination.is_core():
                 messages.error(request, "You cannot move files/folders into a core folder.")
+                return None
+            if not self._validate_destination(request, destination, folders_queryset, current_folder):
+                messages.error(request, _("The destination was not valid so the selected "
+                                          "files and folders were not moved. Please try again."))
                 return None
 
             # PBS: site consistency checks
@@ -1124,11 +1170,9 @@ class FolderAdmin(FolderPermissionModelAdmin):
 
             # We count only topmost files and folders here
             n = files_queryset.count() + folders_queryset.count()
-            conflicting_names = [folder.name for folder in self.get_queryset(request).filter(parent=destination, name__in=folders_queryset.values('name'))]
-            if conflicting_names:
-                messages.error(request, _("Folders with names %s already exist at the selected "
-                                          "destination") % ", ".join(conflicting_names))
-            elif n:
+            if not self._are_candidate_names_valid(request, files_queryset, folders_queryset, destination):
+                return None
+            if n:
                 self._move_files_and_folders_impl(files_queryset, folders_queryset, destination)
                 self.message_user(request, _("Successfully moved %(count)d files and/or folders to folder '%(destination)s'.") % {
                     "count": n,
@@ -1341,6 +1385,19 @@ class FolderAdmin(FolderPermissionModelAdmin):
                                         "the selected files and folders."))
             return None
 
+        # PBS: toggling restriction needs the can_restrict_operations permission
+        # (on the object's site), not just the right to modify it.
+        def _may_toggle(obj):
+            try:
+                return obj.can_change_restricted(request.user)
+            except IntegrityError:
+                return False
+
+        if not all(_may_toggle(o) for o in itertools.chain(files_qs, folders_qs)):
+            messages.warning(request, _("You are not allowed to modify the restrictions on "
+                                        "the selected files and folders."))
+            return None
+
         count = [0]
 
         def set_files_or_folders(filer_obj):
@@ -1374,6 +1431,22 @@ class FolderAdmin(FolderPermissionModelAdmin):
 
     disable_restriction.short_description = _("Disable role restriction for selected files and/or folders")
 
+    def _are_candidate_names_valid(self, request, files_qs, folders_qs, destination, suffix=''):
+        """PBS: refuse move/copy when names already exist in the destination."""
+        suffix = suffix or ''
+        candidate_names = [self._generate_new_filename(n, suffix) if suffix else n
+                           for n in folders_qs.values_list('name', flat=True)]
+        for file_obj in files_qs:
+            name = file_obj.name or file_obj.original_filename or ''
+            candidate_names.append(self._generate_new_filename(name, suffix) if suffix else name)
+        existing = [e.actual_name if hasattr(e, 'actual_name') else e.name
+                    for e in destination.entries_with_names(candidate_names)]
+        if existing:
+            messages.error(request, _("File or folders with names %s already exist at the "
+                                      "selected destination") % ", ".join(existing))
+            return False
+        return True
+
     def _generate_new_filename(self, filename, suffix):
         basename, extension = os.path.splitext(filename)
         return basename + suffix + extension
@@ -1385,17 +1458,32 @@ class FolderAdmin(FolderPermissionModelAdmin):
 
         # We are assuming here that we are operating on an already saved database objects with current database state available
 
-        filename = self._generate_new_filename(file_obj.file.name, suffix)
-
         # Due to how inheritance works, we have to set both pk and id to None
         file_obj.pk = None
         file_obj.id = None
-        file_obj.save()
+        file_obj.restricted = False
         file_obj.folder = destination
-        file_obj._file_data_changed_hint = False  # no need to update size, sha1, etc.
-        file_obj.file = file_obj._copy_file(filename)
         file_obj.original_filename = self._generate_new_filename(file_obj.original_filename, suffix)
+        if file_obj.name:
+            file_obj.name = self._generate_new_filename(file_obj.name, suffix)
+        # PBS: always copy to a fresh, unused storage key. With
+        # AWS_S3_FILE_OVERWRITE a colliding key would make two rows share (and
+        # later delete) one storage object.
+        new_path = self._unique_storage_path(
+            file_obj, file_obj.file.field.upload_to(file_obj, file_obj.actual_name))
+        file_obj._file_data_changed_hint = False  # no need to update size, sha1, etc.
+        file_obj.file = file_obj._copy_file(new_path)
         file_obj.save()
+
+    def _unique_storage_path(self, file_obj, path):
+        storage = file_obj.file.storages['public' if file_obj.is_public else 'private']
+        base, ext = os.path.splitext(path)
+        candidate = path
+        counter = itertools.count(1)
+        while (File._base_manager.filter(file=candidate).exists()
+               or storage.exists(candidate)):
+            candidate = f"{base}_{next(counter)}{ext}"
+        return candidate
 
     def _copy_files(self, files, destination, suffix, overwrite):
         for f in files:
@@ -1460,13 +1548,14 @@ class FolderAdmin(FolderPermissionModelAdmin):
                     destination = self.get_queryset(request).get(pk=request.POST.get('destination'))
                 except self.model.DoesNotExist:
                     raise PermissionDenied
-                if not self._validate_destination(request, destination, folders_queryset, current_folder):
-                    raise PermissionDenied
-
                 # PBS: validate destination is not a core folder
                 if destination.is_core():
                     messages.warning(request, _("The selected destination was not valid. "
                         "You cannot copy files/folders into a core folder."))
+                    return None
+                if not self._validate_destination(request, destination, folders_queryset, current_folder):
+                    messages.warning(request, _("The selected destination was not valid, so the selected "
+                                                "files and folders were not copied. Please try again."))
                     return None
 
                 # PBS: site consistency checks (same as move)
@@ -1478,6 +1567,10 @@ class FolderAdmin(FolderPermissionModelAdmin):
                         any(s != destination.site_id for s in sites_from_folders if s is not None):
                     messages.warning(request, _("The selected destination was not valid. "
                         "Selected files/folders need to belong to the same site as the destination folder."))
+                    return None
+
+                if not self._are_candidate_names_valid(
+                        request, files_queryset, folders_queryset, destination, form.cleaned_data['suffix']):
                     return None
 
                 if files_queryset.count() + folders_queryset.count():
