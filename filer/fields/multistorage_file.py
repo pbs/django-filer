@@ -1,10 +1,17 @@
-#-*- coding: utf-8 -*-
-from easy_thumbnails import fields as easy_thumbnails_fields, \
-    files as easy_thumbnails_files
+import base64
+import hashlib
+import warnings
+from io import BytesIO
 
-from filer import settings as filer_settings
-from filer.utils.filer_easy_thumbnails import ThumbnailerNameMixin
-from filer.utils.cdn import get_cdn_url
+from django.core.files.base import ContentFile
+from django.db.models.fields.files import FileDescriptor
+
+from easy_thumbnails import fields as easy_thumbnails_fields
+from easy_thumbnails import files as easy_thumbnails_files
+
+from .. import settings as filer_settings
+from ..utils.cdn import get_cdn_url
+from ..utils.filer_easy_thumbnails import ThumbnailerNameMixin
 
 
 STORAGES = {
@@ -33,7 +40,34 @@ def generate_filename_multistorage(instance, filename):
         return upload_to
 
 
-class CdnAwareThumbnailFile(object):
+class MultiStorageFileDescriptor(FileDescriptor):
+    """
+    This is rather similar to Django's ImageFileDescriptor.
+    It calls <field name>_data_changed on model instance when new
+    value is set. The callback is supposed to update fields which
+    are related to file data (like size, checksum, etc.).
+    When this is called from model __init__ (prev_assigned=False),
+    it does nothing because related fields might not have values yet.
+    In such case data_changed callback should be called at the end of model __init__
+    (File.__init__ in this case).
+    """
+    def __set__(self, instance, value):
+        prev_assigned = self.field.name in instance.__dict__
+        previous_file = instance.__dict__.get(self.field.name)
+        super().__set__(instance, value)
+
+        # To prevent recalculating file data related attributes when we are instantiating
+        # an object from the database, update only if the field had a value before this assignment.
+        # To prevent recalculating upon reassignment of the same file, update only if value is
+        # different from the previous one.
+        if prev_assigned and value != previous_file:
+            callback_attr = f'{self.field.name}_data_changed'
+            if hasattr(instance, callback_attr):
+                getattr(instance, callback_attr)()
+
+
+class CdnAwareThumbnailFile:
+    """PBS: expose CDN urls for thumbnails."""
 
     def __init__(self, thumbnail_file, filer_file):
         self._thumbnail_file = thumbnail_file
@@ -52,7 +86,7 @@ class MultiStorageFieldFile(ThumbnailerNameMixin,
     def __init__(self, instance, field, name):
         """
         This is a little weird, but I couldn't find a better solution.
-        Thumbnailer.__init__ is called first for proper object inizialization.
+        Thumbnailer.__init__ is called first for proper object initialisation.
         Then we override some attributes defined at runtime with properties.
         We cannot simply call super().__init__ because filer Field objects
         doesn't have a storage attribute.
@@ -97,41 +131,88 @@ class MultiStorageFieldFile(ThumbnailerNameMixin,
         else:
             return self.thumbnail_options['private'].get('base_dir', '')
 
-    def _get_url(self):
-        if self.instance.is_in_trash():
+    def _in_trash(self):
+        return hasattr(self.instance, 'is_in_trash') and self.instance.is_in_trash()
+
+    @property
+    def url(self):
+        # PBS: trashed files have no public url (their storage key is under
+        # the trash prefix); everything else goes through the CDN wrapper.
+        if self._in_trash():
             return ''
-        url = super(MultiStorageFieldFile, self).url
-        return get_cdn_url(self.instance, url)
-    url = property(_get_url)
+        return get_cdn_url(self.instance, super().url)
 
-    def save(self, name, content, save=True):
-        content.seek(0) # Ensure we upload the whole file
-        super(MultiStorageFieldFile, self).save(name, content, save)
-
-    def get_thumbnail(self, opts, save=True, generate=None):
-        if self.instance.is_in_trash():
+    def get_thumbnail(self, thumbnail_options, save=True, generate=None):
+        # PBS: prevent thumbnail generation for soft-deleted (trashed) files
+        if self._in_trash():
             return None
-        thumbnail = super(MultiStorageFieldFile, self).get_thumbnail(opts, save, generate)
+        thumbnail = super().get_thumbnail(thumbnail_options, save=save, generate=generate)
+        if thumbnail is None:
+            return None
         return CdnAwareThumbnailFile(thumbnail, self.instance)
 
     def get_thumbnails(self, *args, **kwargs):
-        if self.instance.is_in_trash():
+        if self._in_trash():
             return []
-        return super(MultiStorageFieldFile, self).get_thumbnails(
-            *args, **kwargs)
+        return super().get_thumbnails(*args, **kwargs)
+
+    def save(self, name, content, save=True):
+        content.seek(0)  # Ensure we upload the whole file
+        super().save(name, content, save)
+
+    def exists(self):
+        """
+        Returns ``True`` if underlying file exists in storage.
+        """
+        return self.name and self.storage.exists(self.name)
 
 
 class MultiStorageFileField(easy_thumbnails_fields.ThumbnailerField):
     attr_class = MultiStorageFieldFile
+    descriptor_class = MultiStorageFileDescriptor
 
     def __init__(self, verbose_name=None, name=None,
                  storages=None, thumbnail_storages=None, thumbnail_options=None, **kwargs):
-        # fix for makemigrations
-        kwargs.pop("upload_to", None)
+        if 'upload_to' in kwargs:  # pragma: no cover
+            upload_to = kwargs.pop("upload_to")
+            if upload_to != generate_filename_multistorage:
+                warnings.warn("MultiStorageFileField can handle only File objects;"
+                              "%s passed" % upload_to, SyntaxWarning)
         self.storages = storages or STORAGES
         self.thumbnail_storages = thumbnail_storages or THUMBNAIL_STORAGES
         self.thumbnail_options = thumbnail_options or THUMBNAIL_OPTIONS
         super(easy_thumbnails_fields.ThumbnailerField, self).__init__(
-                                      verbose_name=verbose_name, name=name,
-                                      upload_to=generate_filename_multistorage,
-                                      storage=None, **kwargs)
+            verbose_name=verbose_name, name=name,
+            upload_to=generate_filename_multistorage,
+            storage=None, **kwargs)  # grandparent super
+
+    def value_to_string(self, obj):
+        value = super().value_to_string(obj)
+        if not filer_settings.FILER_DUMP_PAYLOAD:
+            return value
+        try:
+            payload_file = BytesIO(self.storage.open(value).read())
+            sha = hashlib.sha1()
+            sha.update(payload_file.read())
+            if sha.hexdigest() != obj.sha1:
+                warnings.warn('The checksum for "%s" diverges. Check for file consistency!' % obj.original_filename)
+            payload_file.seek(0)
+            encoded_string = base64.b64encode(payload_file.read()).decode('utf-8')
+            return value, encoded_string
+        except OSError:
+            warnings.warn(f'The payload for "{obj.original_filename}" is missing. No such file on disk: {self.storage.location}!')
+            return value
+
+    def to_python(self, value):
+        if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str):
+            filename, payload = value
+            try:
+                payload = base64.b64decode(payload)
+            except TypeError:
+                pass
+            else:
+                if self.storage.exists(filename):
+                    self.storage.delete(filename)
+                self.storage.save(filename, ContentFile(payload))
+                return filename
+        return value

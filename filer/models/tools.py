@@ -12,8 +12,11 @@ def discard_clipboard_files(clipboard, files):
     clipboard.clipboarditem_set.filter(file__in=files).delete()
 
 
-def delete_clipboard(clipboard):
+def delete_clipboard(clipboard, user=None):
+    """Delete the clipboard's files; with ``user`` only those they may delete."""
     for file_obj in clipboard.files.all():
+        if user is not None and not file_obj.has_delete_permission(user):
+            continue
         file_obj.delete()
 
 
