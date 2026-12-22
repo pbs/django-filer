@@ -62,17 +62,20 @@ def file_uuid(file_obj, using=None):
     """
     from ..models import File
 
-    loaded = getattr(file_obj, '__dict__', {}).get('uuid')
+    own = _alias_of(file_obj)
+    # the instance's own value only answers for its own database
+    same_database = using is None or own is None or using == own
+    loaded = getattr(file_obj, '__dict__', {}).get('uuid') if same_database else None
     if loaded:
         return loaded
-    using = using or _alias_of(file_obj)
+    using = using or own
     file_id = getattr(file_obj, 'pk', file_obj)
     rows = _files(using).filter(pk=file_id)
     found = rows.values_list('uuid', flat=True).first()
     if found is None:
         _fill([file_id], using)
         found = rows.values_list('uuid', flat=True).first()
-    if found and isinstance(file_obj, File):
+    if found and isinstance(file_obj, File) and same_database:
         file_obj.uuid = found
     return found
 
@@ -94,11 +97,14 @@ def file_by_uuid(value, using=None):
 def file_uuids_for(files, create_missing=True, using=None):
     """
     ``{file id: uuid}`` for many files in one query, e.g. for a folder
-    listing. ``files`` is a queryset, or ``File`` objects and ids, all from one
+    listing. ``files`` is a queryset, or ``File`` objects and ids (any
+    iterable, a generator too), all from one
     database (``ValueError`` otherwise: an id-keyed result can't hold two).
     Files without a uuid (saved by code older than the field) get one, unless
     ``create_missing`` is false.
     """
+    if not isinstance(files, QuerySet):
+        files = list(files)  # a generator or iterator is read twice below
     using = using or _alias_of_many(files)
     file_ids = {getattr(f, 'pk', f) for f in files} - {None}
     if not file_ids:

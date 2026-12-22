@@ -127,6 +127,14 @@ class FileUuidTests(TestCase):
         self.assertIsInstance(file_uuids_for(files)[files[0].pk], uuid.UUID)
         self.assertEqual(file_uuids_for([]), {})
 
+    def test_bulk_lookup_takes_a_generator_or_an_iterator(self):
+        """Copilot on PR 160 (2364a5f7): a one-pass iterable is read once, not exhausted."""
+        files = [_file(f'{i}.bin') for i in range(2)]
+        expected = {f.pk: f.uuid for f in files}
+        self.assertEqual(file_uuids_for(f for f in files), expected)
+        self.assertEqual(file_uuids_for(iter([f.pk for f in files])), expected)
+        self.assertEqual(file_uuids_for(File.objects.filter(pk__in=expected).iterator()), expected)
+
     def test_ids_for_uuids(self):
         a, b = _file('a.bin'), _file('b.bin')
         found = file_ids_for_uuids([a.uuid, str(b.uuid), 'junk', str(uuid.uuid4())])
@@ -255,6 +263,13 @@ class OtherDatabaseTests(TestCase):
         found = file_uuids_for(File.objects.using('other').filter(pk=self.there.pk))
         self.assertEqual(found[self.there.pk], self._uuid_in('other', self.there))
         self.assertEqual(self._uuid_in('default', self.here), self.here.uuid)
+
+    def test_an_explicit_database_wins_over_the_loaded_value(self):
+        """Copilot on PR 160 (2364a5f7): the instance's own uuid only answers for its own database."""
+        self.assertEqual(file_uuid(self.here, using='other'), self.there.uuid)
+        self.assertEqual(self.here.uuid, _uuid_of(self.here))  # not overwritten with the other database's
+        self.assertEqual(file_uuid(self.here, using='default'), self.here.uuid)
+        self.assertEqual(file_uuid(self.here), self.here.uuid)
 
     def test_lookups_by_uuid_take_the_database(self):
         self.assertEqual(file_by_uuid(self.there.uuid, using='other').pk, self.there.pk)
