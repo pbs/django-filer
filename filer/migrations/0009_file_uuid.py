@@ -116,6 +116,18 @@ def make_uuid_unique(apps, schema_editor):
             cursor.execute(f'ALTER TABLE {FILE_TABLE} ADD CONSTRAINT {INDEX} UNIQUE USING INDEX {INDEX}')
 
 
+def drop_uuid_unique(apps, schema_editor):
+    """
+    Reverse of ``make_uuid_unique``: the column must lose its uniqueness before
+    ``remove_uuid_column`` drops it (SQLite refuses to drop a UNIQUE column).
+    """
+    if schema_editor.connection.vendor == 'postgresql':
+        schema_editor.execute(f'ALTER TABLE {FILE_TABLE} DROP CONSTRAINT IF EXISTS {INDEX}')
+        return
+    File = apps.get_model('filer', 'File')
+    schema_editor.alter_field(File, _uuid_field(File, unique=True), _uuid_field(File))
+
+
 class Migration(migrations.Migration):
     atomic = False
 
@@ -136,7 +148,7 @@ class Migration(migrations.Migration):
         ),
         migrations.RunPython(fill_uuids, migrations.RunPython.noop),
         migrations.SeparateDatabaseAndState(
-            database_operations=[migrations.RunPython(make_uuid_unique, migrations.RunPython.noop)],
+            database_operations=[migrations.RunPython(make_uuid_unique, drop_uuid_unique)],
             state_operations=[
                 migrations.AlterField(
                     model_name='file',

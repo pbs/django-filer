@@ -7,7 +7,8 @@ from django.apps import apps
 from django.contrib.sites.models import Site
 from django.core.files.base import ContentFile
 from django.db import IntegrityError, connection, transaction
-from django.test import TestCase
+from django.core.management import call_command
+from django.test import TestCase, TransactionTestCase
 
 from filer.models import File, Folder
 from filer.models.imagemodels import Image
@@ -71,6 +72,20 @@ class FileUuidTests(TestCase):
         partial.name = 'renamed.bin'
         partial.save(update_fields=['name'])
         self.assertEqual(_uuid_of(f), before)
+
+    def test_saving_a_stale_instance_keeps_the_uuid_another_request_published(self):
+        """Copilot on PR 160: an instance loaded with no uuid must not replace one made since."""
+        f = _file()
+        _as_if_saved_by_older_code(f)
+        stale = File.objects.get(pk=f.pk)
+        self.assertIsNone(stale.uuid)
+        published = file_uuid(f.pk)  # another request makes it, and a link names it
+        stale.name = 'renamed.bin'
+        stale.save(update_fields=['name'])
+        self.assertEqual(_uuid_of(f), published)
+        self.assertEqual(stale.uuid, published)
+        stale.save()  # a full save too
+        self.assertEqual(_uuid_of(f), published)
 
     def test_uuids_are_unique(self):
         a, b = _file('a.bin'), _file('b.bin')
@@ -203,3 +218,69 @@ class MigrationBackfillTests(TestCase):
                         cursor.execute(f'DROP TABLE {table}')
                 self.assertEqual(_uuid_of(a), handed_out)
                 self.assertFalse(File._base_manager.filter(pk=999999).exists())
+
+
+class OtherDatabaseTests(TestCase):
+    """Copilot on PR 160: a file is looked up, and filled, in the database it came from."""
+    databases = {'default', 'other'}
+
+    def setUp(self):
+        self.here = _file('here.bin')
+        self.there = File.objects.using('other').create(
+            pk=self.here.pk, original_filename='there.bin', file=ContentFile(b'x', name='there.bin'))
+        self.assertNotEqual(self.here.uuid, self.there.uuid)
+
+    def _uuid_in(self, alias, file_obj):
+        return File._base_manager.using(alias).filter(pk=file_obj.pk).values_list('uuid', flat=True).get()
+
+    def test_file_uuid_uses_the_files_database(self):
+        File._base_manager.using('other').filter(pk=self.there.pk).update(uuid=None)
+        loaded = File.objects.using('other').get(pk=self.there.pk)
+        made = file_uuid(loaded)
+        self.assertEqual(made, self._uuid_in('other', self.there))
+        self.assertEqual(self._uuid_in('default', self.here), self.here.uuid)  # untouched
+        self.assertNotEqual(made, self.here.uuid)
+
+    def test_bulk_lookup_uses_the_querysets_or_the_objects_database(self):
+        there = File.objects.using('other').filter(pk=self.there.pk)
+        self.assertEqual(file_uuids_for(there), {self.there.pk: self.there.uuid})
+        self.assertEqual(file_uuids_for(list(there)), {self.there.pk: self.there.uuid})
+        self.assertEqual(file_uuids_for([self.there.pk], using='other'), {self.there.pk: self.there.uuid})
+        self.assertEqual(file_uuids_for([self.here.pk]), {self.here.pk: self.here.uuid})
+        with self.assertRaises(ValueError):
+            file_uuids_for([self.here, list(there)[0]])
+
+    def test_bulk_fill_happens_in_that_database(self):
+        File._base_manager.using('other').filter(pk=self.there.pk).update(uuid=None)
+        found = file_uuids_for(File.objects.using('other').filter(pk=self.there.pk))
+        self.assertEqual(found[self.there.pk], self._uuid_in('other', self.there))
+        self.assertEqual(self._uuid_in('default', self.here), self.here.uuid)
+
+    def test_lookups_by_uuid_take_the_database(self):
+        self.assertEqual(file_by_uuid(self.there.uuid, using='other').pk, self.there.pk)
+        self.assertIsNone(file_by_uuid(self.there.uuid))
+        self.assertEqual(file_ids_for_uuids([self.there.uuid], using='other'), {str(self.there.uuid): self.there.pk})
+        self.assertEqual(file_ids_for_uuids([self.there.uuid]), {})
+
+    def test_saving_a_stale_instance_fills_its_own_database(self):
+        File._base_manager.using('other').filter(pk=self.there.pk).update(uuid=None)
+        stale = File.objects.using('other').get(pk=self.there.pk)
+        stale.name = 'renamed.bin'
+        stale.save(update_fields=['name'])
+        self.assertEqual(stale.uuid, self._uuid_in('other', self.there))
+        self.assertEqual(self._uuid_in('default', self.here), self.here.uuid)
+
+
+@skipIf(connection.vendor == 'postgresql', 'checked on PostgreSQL with migrate separately')
+class MigrationRollbackTests(TransactionTestCase):
+    """Copilot on PR 160: 0009 can be reversed (SQLite refused to drop the UNIQUE column)."""
+
+    def test_0009_reverses_and_applies_again(self):
+        _file('a.bin')
+        call_command('migrate', 'filer', '0008', verbosity=0)
+        columns = [c.name for c in connection.introspection.get_table_description(connection.cursor(), 'filer_file')]
+        self.assertNotIn('uuid', columns)
+        call_command('migrate', 'filer', verbosity=0)
+        self.assertFalse(File._base_manager.filter(uuid__isnull=True).exists())
+        constraints = connection.introspection.get_constraints(connection.cursor(), 'filer_file')
+        self.assertTrue(any(c['unique'] and c['columns'] == ['uuid'] for c in constraints.values()))
