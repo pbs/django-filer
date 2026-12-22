@@ -2,11 +2,12 @@
 from django.db.models.signals import post_save
 
 
-def make_file_uuid(sender, instance, created, raw=False, **kwargs):
+def make_file_uuid(sender, instance, created, raw=False, using=None, **kwargs):
     from .models import File, FileUuid
 
     if created and not raw and isinstance(instance, File):
-        FileUuid.objects.get_or_create(file_id=instance.pk)
+        # in the database the file was saved to (``file.save(using=...)``), not the router's
+        FileUuid.objects.using(using).get_or_create(file_id=instance.pk)
 
 
 def connect():

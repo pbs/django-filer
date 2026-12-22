@@ -79,9 +79,21 @@ def cascade_in_the_database(apps, schema_editor):
     Django creates the foreign key from ``deferred_sql`` at the end of the
     migration, so this is appended there too, to run after it. The constraint
     Django made is found by introspection rather than by its generated name.
+
+    Until that foreign key exists, an old process can still delete a file for
+    good after the backfill read it, which would leave a row for no file and
+    fail the foreign key (rolling the migration back). So, before any of the
+    deferred statements, ``filer_file`` is locked against deletes (the lock
+    adding the foreign key takes anyway, only taken earlier; it is held to the
+    end of the migration) and the rows of files deleted meanwhile are dropped.
     """
     if schema_editor.connection.vendor != 'postgresql':
         return
+    schema_editor.deferred_sql[:0] = [
+        f'LOCK TABLE {FILE_TABLE} IN SHARE ROW EXCLUSIVE MODE',
+        f'DELETE FROM {TABLE} u WHERE NOT EXISTS '
+        f'(SELECT 1 FROM {FILE_TABLE} f WHERE f.id = u.file_id)',
+    ]
     schema_editor.deferred_sql.append(f"""
 DO $$
 DECLARE c text;

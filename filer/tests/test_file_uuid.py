@@ -31,6 +31,16 @@ class FileUuidTests(TestCase):
         self.assertEqual(a.sha1, b.sha1)
         self.assertNotEqual(a.download_uuid.uuid, b.download_uuid.uuid)
 
+    def test_the_uuid_is_made_in_the_database_the_file_was_saved_to(self):
+        from unittest import mock
+
+        from filer.signals import make_file_uuid
+        f = _file()
+        with mock.patch.object(FileUuid.objects, 'using') as using:
+            make_file_uuid(File, f, created=True, using='secondary')
+        using.assert_called_once_with('secondary')
+        using.return_value.get_or_create.assert_called_once_with(file_id=f.pk)
+
     def test_an_image_gets_a_uuid(self):
         import io
         buf = io.BytesIO()
@@ -174,3 +184,26 @@ class MigrationBackfillTests(TestCase):
                 cursor.execute('DROP TABLE django_filer_rest_fileuuid')
         self.assertEqual(FileUuid.objects.get(file_id=a.pk).uuid, legacy_value)
         self.assertFalse(FileUuid.objects.filter(file_id=999999).exists())
+
+
+class MigrationForeignKeyTests(TestCase):
+    """The PostgreSQL foreign key of 0009, as statements left for the end of the migration."""
+
+    def test_files_are_locked_and_rows_of_deleted_files_dropped_before_the_foreign_key(self):
+        mod = importlib.import_module('filer.migrations.0009_fileuuid')
+
+        class _Connection:
+            vendor = 'postgresql'
+
+        class _Editor:
+            connection = _Connection()
+            deferred_sql = ['-- the foreign key Django made']
+
+        editor = _Editor()
+        mod.cascade_in_the_database(apps, editor)
+        statements = [str(statement) for statement in editor.deferred_sql]
+        # an old process deleting a file after the backfill read it must not fail the foreign key
+        self.assertEqual(statements[0], 'LOCK TABLE filer_file IN SHARE ROW EXCLUSIVE MODE')
+        self.assertTrue(statements[1].startswith('DELETE FROM filer_fileuuid u WHERE NOT EXISTS'))
+        self.assertEqual(statements[2], '-- the foreign key Django made')
+        self.assertIn('ON DELETE CASCADE', statements[-1])
