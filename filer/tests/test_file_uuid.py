@@ -1,4 +1,4 @@
-"""BEN-3694: every filer file has a random, unique uuid for its download links."""
+"""BEN-3694: every filer file has a random, unique uuid (File.uuid) for its download links."""
 import importlib
 import uuid
 from unittest import skipIf
@@ -6,10 +6,10 @@ from unittest import skipIf
 from django.apps import apps
 from django.contrib.sites.models import Site
 from django.core.files.base import ContentFile
-from django.db import connection
+from django.db import IntegrityError, connection, transaction
 from django.test import TestCase
 
-from filer.models import File, FileUuid, Folder
+from filer.models import File, Folder
 from filer.models.imagemodels import Image
 from filer.tests.helpers import create_image
 from filer.utils.file_links import numbers_in, remap_uuid_links, rewrite_links, uuids_in
@@ -21,84 +21,101 @@ def _file(name='a.bin', content=b'same content', folder=None):
                                file=ContentFile(content, name=name))
 
 
+def _as_if_saved_by_older_code(file_obj):
+    """No uuid, as for a file a container without the field saved during the deploy."""
+    File._base_manager.filter(pk=file_obj.pk).update(uuid=None)
+
+
+def _uuid_of(file_obj):
+    return File._base_manager.filter(pk=file_obj.pk).values_list('uuid', flat=True).get()
+
+
 class FileUuidTests(TestCase):
     def test_a_new_file_gets_a_uuid(self):
         f = _file()
-        self.assertIsInstance(f.download_uuid.uuid, uuid.UUID)
+        self.assertIsInstance(f.uuid, uuid.UUID)
+        self.assertEqual(_uuid_of(f), f.uuid)
 
     def test_files_with_the_same_content_get_different_uuids(self):
         a, b = _file('a.bin'), _file('b.bin')
         self.assertEqual(a.sha1, b.sha1)
-        self.assertNotEqual(a.download_uuid.uuid, b.download_uuid.uuid)
-
-    def test_the_uuid_is_made_in_the_database_the_file_was_saved_to(self):
-        from unittest import mock
-
-        from filer.signals import make_file_uuid
-        f = _file()
-        with mock.patch.object(FileUuid.objects, 'using') as using:
-            make_file_uuid(File, f, created=True, using='secondary')
-        using.assert_called_once_with('secondary')
-        using.return_value.get_or_create.assert_called_once_with(file_id=f.pk)
+        self.assertNotEqual(a.uuid, b.uuid)
 
     def test_an_image_gets_a_uuid(self):
         import io
         buf = io.BytesIO()
         create_image().save(buf, 'PNG')
         img = Image.objects.create(original_filename='i.png', file=ContentFile(buf.getvalue(), name='i.png'))
-        self.assertTrue(FileUuid.objects.filter(file_id=img.pk).exists())
+        self.assertIsInstance(_uuid_of(img), uuid.UUID)
 
     def test_saving_again_keeps_the_uuid(self):
         f = _file()
-        before = f.download_uuid.uuid
+        before = f.uuid
         f.name = 'renamed.bin'
         f.save()
-        self.assertEqual(FileUuid.objects.get(file_id=f.pk).uuid, before)
-        self.assertEqual(FileUuid.objects.filter(file_id=f.pk).count(), 1)
+        self.assertEqual(_uuid_of(f), before)
+
+    def test_saving_a_file_without_one_gives_it_a_uuid_even_with_update_fields(self):
+        f = _file()
+        _as_if_saved_by_older_code(f)
+        f = File.objects.get(pk=f.pk)
+        self.assertIsNone(f.uuid)
+        f.name = 'renamed.bin'
+        f.save(update_fields=['name'])
+        self.assertIsInstance(_uuid_of(f), uuid.UUID)
+
+    def test_a_uuid_left_out_by_only_is_not_replaced(self):
+        f = _file()
+        before = f.uuid
+        partial = File.objects.only('id', 'name').get(pk=f.pk)
+        partial.name = 'renamed.bin'
+        partial.save(update_fields=['name'])
+        self.assertEqual(_uuid_of(f), before)
+
+    def test_uuids_are_unique(self):
+        a, b = _file('a.bin'), _file('b.bin')
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            File._base_manager.filter(pk=b.pk).update(uuid=a.uuid)
 
     def test_file_uuid_makes_one_for_a_file_without(self):
         f = _file()
-        FileUuid.objects.filter(file_id=f.pk).delete()
-        made = file_uuid(f)
-        self.assertEqual(FileUuid.objects.get(file_id=f.pk).uuid, made)
-        self.assertEqual(file_uuid(f.pk), made)  # by id, and stable
+        _as_if_saved_by_older_code(f)
+        made = file_uuid(f.pk)
+        self.assertEqual(_uuid_of(f), made)
+        self.assertEqual(file_uuid(File.objects.get(pk=f.pk)), made)  # stable
+        self.assertIsNone(file_uuid(999999))
 
     def test_file_by_uuid(self):
         f = _file()
-        self.assertEqual(file_by_uuid(f.download_uuid.uuid), f)
-        self.assertEqual(file_by_uuid(str(f.download_uuid.uuid)), f)
+        self.assertEqual(file_by_uuid(f.uuid), f)
+        self.assertEqual(file_by_uuid(str(f.uuid)), f)
         self.assertIsNone(file_by_uuid('not-a-uuid'))
         self.assertIsNone(file_by_uuid(None))
         self.assertIsNone(file_by_uuid(uuid.uuid4()))
 
-    def test_a_trashed_file_is_not_found_by_uuid_and_keeps_its_row(self):
+    def test_a_trashed_file_is_not_found_by_uuid_and_keeps_it(self):
         f = File.objects.get(pk=_file().pk)
-        value = f.download_uuid.uuid
+        value = f.uuid
         f.delete()  # soft delete
         self.assertIsNone(file_by_uuid(value))
-        self.assertTrue(FileUuid.objects.filter(file_id=f.pk).exists())
         File.trash.get(pk=f.pk).restore()
         self.assertEqual(file_by_uuid(value).pk, f.pk)
-
-    def test_a_permanently_deleted_file_loses_its_row(self):
-        f = File.objects.get(pk=_file().pk)
-        f.delete(to_trash=False)
-        self.assertFalse(FileUuid.objects.filter(file_id=f.pk).exists())
+        self.assertEqual(_uuid_of(f), value)
 
     def test_bulk_lookup_is_one_query_and_fills_missing(self):
         files = [_file(f'{i}.bin') for i in range(3)]
         with self.assertNumQueries(1):
             found = file_uuids_for(files)
-        self.assertEqual(set(found), {f.pk for f in files})
-        FileUuid.objects.filter(file_id=files[0].pk).delete()
+        self.assertEqual(found, {f.pk: f.uuid for f in files})
+        _as_if_saved_by_older_code(files[0])
         self.assertNotIn(files[0].pk, file_uuids_for(files, create_missing=False))
-        self.assertIn(files[0].pk, file_uuids_for(files))
+        self.assertIsInstance(file_uuids_for(files)[files[0].pk], uuid.UUID)
         self.assertEqual(file_uuids_for([]), {})
 
     def test_ids_for_uuids(self):
         a, b = _file('a.bin'), _file('b.bin')
-        found = file_ids_for_uuids([a.download_uuid.uuid, str(b.download_uuid.uuid), 'junk', str(uuid.uuid4())])
-        self.assertEqual(found, {str(a.download_uuid.uuid): a.pk, str(b.download_uuid.uuid): b.pk})
+        found = file_ids_for_uuids([a.uuid, str(b.uuid), 'junk', str(uuid.uuid4())])
+        self.assertEqual(found, {str(a.uuid): a.pk, str(b.uuid): b.pk})
 
     def test_a_copied_file_gets_its_own_uuid(self):
         from django.contrib.auth import get_user_model
@@ -115,7 +132,8 @@ class FileUuidTests(TestCase):
             'action': 'copy_files_and_folders', 'post': 'yes', 'destination': dst_folder.pk, 'suffix': '',
             helpers.ACTION_CHECKBOX_NAME: [filer_obj_as_checkox(src)]}, follow=True)
         copy = File.objects.get(folder=dst_folder)
-        self.assertNotEqual(copy.download_uuid.uuid, File.objects.get(pk=src.pk).download_uuid.uuid)
+        self.assertIsNotNone(copy.uuid)
+        self.assertNotEqual(copy.uuid, _uuid_of(src))
 
 
 class FileLinksTests(TestCase):
@@ -146,64 +164,42 @@ class FileLinksTests(TestCase):
 
 @skipIf(connection.vendor == 'postgresql', 'the PostgreSQL path of 0009 is SQL, run by migrate')
 class MigrationBackfillTests(TestCase):
-    """The non-PostgreSQL path of 0009."""
+    """The non-PostgreSQL path of 0009's backfill."""
 
     def _run(self):
-        mod = importlib.import_module('filer.migrations.0009_fileuuid')
+        mod = importlib.import_module('filer.migrations.0009_file_uuid')
 
         class _Editor:
             pass
         _Editor.connection = connection
-        mod.make_uuids(apps, _Editor())
+        mod.fill_uuids(apps, _Editor())
 
-    def test_backfill_gives_every_file_a_row_and_keeps_existing(self):
+    def test_backfill_gives_every_file_a_uuid_and_keeps_existing(self):
         a, b = _file('a.bin'), _file('b.bin')
-        kept = a.download_uuid.uuid
-        FileUuid.objects.filter(file_id=b.pk).delete()
+        kept = a.uuid
+        _as_if_saved_by_older_code(b)
         self._run()
-        self.assertEqual(FileUuid.objects.get(file_id=a.pk).uuid, kept)
-        self.assertTrue(FileUuid.objects.filter(file_id=b.pk).exists())
+        self.assertEqual(_uuid_of(a), kept)
+        self.assertIsInstance(_uuid_of(b), uuid.UUID)
         self._run()  # can run again
-        self.assertEqual(FileUuid.objects.count(), File._base_manager.count())
+        self.assertFalse(File._base_manager.filter(uuid__isnull=True).exists())
 
-    def test_backfill_copies_uuids_from_the_legacy_bento_table(self):
-        a = _file('a.bin')
-        FileUuid.objects.all().delete()
-        legacy_value = uuid.uuid4()
-        with connection.cursor() as cursor:
-            cursor.execute('CREATE TABLE django_filer_rest_fileuuid '
-                           '(id integer PRIMARY KEY, file_id integer UNIQUE, uuid char(32))')
-            cursor.execute('INSERT INTO django_filer_rest_fileuuid (id, file_id, uuid) VALUES (1, %s, %s)',
-                           [a.pk, legacy_value.hex])
-            cursor.execute('INSERT INTO django_filer_rest_fileuuid (id, file_id, uuid) VALUES (2, 999999, %s)',
-                           [uuid.uuid4().hex])  # a file that no longer exists
-        try:
-            self._run()
-        finally:
-            with connection.cursor() as cursor:
-                cursor.execute('DROP TABLE django_filer_rest_fileuuid')
-        self.assertEqual(FileUuid.objects.get(file_id=a.pk).uuid, legacy_value)
-        self.assertFalse(FileUuid.objects.filter(file_id=999999).exists())
-
-
-class MigrationForeignKeyTests(TestCase):
-    """The PostgreSQL foreign key of 0009, as statements left for the end of the migration."""
-
-    def test_files_are_locked_and_rows_of_deleted_files_dropped_before_the_foreign_key(self):
-        mod = importlib.import_module('filer.migrations.0009_fileuuid')
-
-        class _Connection:
-            vendor = 'postgresql'
-
-        class _Editor:
-            connection = _Connection()
-            deferred_sql = ['-- the foreign key Django made']
-
-        editor = _Editor()
-        mod.cascade_in_the_database(apps, editor)
-        statements = [str(statement) for statement in editor.deferred_sql]
-        # an old process deleting a file after the backfill read it must not fail the foreign key
-        self.assertEqual(statements[0], 'LOCK TABLE filer_file IN SHARE ROW EXCLUSIVE MODE')
-        self.assertTrue(statements[1].startswith('DELETE FROM filer_fileuuid u WHERE NOT EXISTS'))
-        self.assertEqual(statements[2], '-- the foreign key Django made')
-        self.assertIn('ON DELETE CASCADE', statements[-1])
+    def test_backfill_keeps_the_uuids_already_handed_out(self):
+        for table in ('django_filer_rest_fileuuid', 'filer_fileuuid'):
+            with self.subTest(table=table):
+                a = _file('a.bin')
+                _as_if_saved_by_older_code(a)
+                handed_out = uuid.uuid4()
+                with connection.cursor() as cursor:
+                    cursor.execute(f'CREATE TABLE {table} (id integer PRIMARY KEY, file_id integer UNIQUE, uuid char(32))')
+                    cursor.execute(f'INSERT INTO {table} (id, file_id, uuid) VALUES (1, %s, %s)',
+                                   [a.pk, handed_out.hex])
+                    cursor.execute(f'INSERT INTO {table} (id, file_id, uuid) VALUES (2, 999999, %s)',
+                                   [uuid.uuid4().hex])  # a file that no longer exists
+                try:
+                    self._run()
+                finally:
+                    with connection.cursor() as cursor:
+                        cursor.execute(f'DROP TABLE {table}')
+                self.assertEqual(_uuid_of(a), handed_out)
+                self.assertFalse(File._base_manager.filter(pk=999999).exists())

@@ -1,25 +1,48 @@
-"""BEN-3694: the public uuid of a filer file, for download links."""
+"""BEN-3694: the public uuid of a filer file (``File.uuid``), for download links."""
 import uuid as uuid_module
 
-from django.db import IntegrityError, transaction
+
+def _as_uuids(values):
+    found = set()
+    for value in values:
+        try:
+            found.add(value if isinstance(value, uuid_module.UUID) else uuid_module.UUID(str(value)))
+        except (ValueError, AttributeError, TypeError):
+            continue
+    return found
+
+
+def _fill(file_ids):
+    """
+    Give the files among ``file_ids`` that have no uuid one, as one each
+    (files saved by code older than the field). A uuid made meanwhile by
+    another request is kept.
+    """
+    from ..models import File
+
+    for file_id in file_ids:
+        File._base_manager.filter(pk=file_id, uuid__isnull=True).update(uuid=uuid_module.uuid4())
 
 
 def file_uuid(file_obj):
     """
-    The uuid of a file (a ``File`` or its id). One is made now for a file that
-    has none (files made without the post_save signal, e.g. a bulk insert).
+    The uuid of a file (a ``File`` or its id), or ``None`` for a file that
+    doesn't exist. One is made now for a file that has none.
     """
-    from ..models import FileUuid
+    from ..models import File
 
+    loaded = getattr(file_obj, '__dict__', {}).get('uuid')
+    if loaded:
+        return loaded
     file_id = getattr(file_obj, 'pk', file_obj)
-    existing = FileUuid.objects.filter(file_id=file_id).values_list('uuid', flat=True).first()
-    if existing:
-        return existing
-    try:
-        with transaction.atomic():
-            return FileUuid.objects.create(file_id=file_id).uuid
-    except IntegrityError:  # made meanwhile by another request
-        return FileUuid.objects.filter(file_id=file_id).values_list('uuid', flat=True).first()
+    files = File._base_manager.filter(pk=file_id)
+    found = files.values_list('uuid', flat=True).first()
+    if found is None:
+        _fill([file_id])
+        found = files.values_list('uuid', flat=True).first()
+    if found and isinstance(file_obj, File):
+        file_obj.uuid = found
+    return found
 
 
 def file_by_uuid(value):
@@ -29,30 +52,29 @@ def file_by_uuid(value):
     """
     from ..models import File
 
-    try:
-        wanted = value if isinstance(value, uuid_module.UUID) else uuid_module.UUID(str(value))
-    except (ValueError, AttributeError, TypeError):
+    wanted = _as_uuids([value])
+    if not wanted:
         return None
-    return File.objects.filter(download_uuid__uuid=wanted).first()
+    return File.objects.filter(uuid=wanted.pop()).first()
 
 
 def file_uuids_for(files, create_missing=True):
     """
     ``{file id: uuid}`` for many files (``File`` objects or ids) in one query,
-    e.g. for a folder listing. Files without a row (made by a process that did
-    not know the table) get one, unless ``create_missing`` is false.
+    e.g. for a folder listing. Files without a uuid (saved by code older than
+    the field) get one, unless ``create_missing`` is false.
     """
-    from ..models import FileUuid
+    from ..models import File
 
-    file_ids = [getattr(f, 'pk', f) for f in files]
-    file_ids = [pk for pk in file_ids if pk is not None]
+    file_ids = {getattr(f, 'pk', f) for f in files} - {None}
     if not file_ids:
         return {}
-    found = dict(FileUuid.objects.filter(file_id__in=file_ids).values_list('file_id', 'uuid'))
-    missing = [pk for pk in set(file_ids) if pk not in found]
+    rows = list(File._base_manager.filter(pk__in=file_ids).values_list('pk', 'uuid'))
+    found = {pk: value for pk, value in rows if value}
+    missing = [pk for pk, value in rows if not value]
     if missing and create_missing:
-        FileUuid.objects.bulk_create([FileUuid(file_id=pk) for pk in missing], ignore_conflicts=True)
-        found.update(FileUuid.objects.filter(file_id__in=missing).values_list('file_id', 'uuid'))
+        _fill(missing)
+        found.update(File._base_manager.filter(pk__in=missing).values_list('pk', 'uuid'))
     return found
 
 
@@ -61,15 +83,10 @@ def file_ids_for_uuids(uuids):
     ``{uuid text: file id}`` for the uuids that name a file, in one query.
     Values that are not uuids, or name no file, are left out.
     """
-    from ..models import FileUuid
+    from ..models import File
 
-    wanted = set()
-    for value in uuids:
-        try:
-            wanted.add(value if isinstance(value, uuid_module.UUID) else uuid_module.UUID(str(value)))
-        except (ValueError, AttributeError, TypeError):
-            continue
+    wanted = _as_uuids(uuids)
     if not wanted:
         return {}
     return {str(found_uuid): file_id for found_uuid, file_id
-            in FileUuid.objects.filter(uuid__in=wanted).values_list('uuid', 'file_id')}
+            in File._base_manager.filter(uuid__in=wanted).values_list('uuid', 'pk')}

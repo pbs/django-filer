@@ -67,6 +67,3 @@ class FilerConfig(AppConfig):
         #
         self.resolve_validators()
         self.register_optional_heif_supprt()
-
-        from . import signals
-        signals.connect()
