@@ -14,6 +14,11 @@ DATABASES = {
         'ENGINE': 'django.db.backends.sqlite3',
         'NAME': os.path.join(TMP_ROOT, 'filer_test.sqlite3'),
     },
+    # a second database, for the tests that a file is looked up in the database it came from
+    'other': {
+        'ENGINE': 'django.db.backends.sqlite3',
+        'NAME': os.path.join(TMP_ROOT, 'filer_test_other.sqlite3'),
+    },
 }
 INSTALLED_APPS = [
     'filer',

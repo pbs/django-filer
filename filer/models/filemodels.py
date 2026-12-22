@@ -3,6 +3,7 @@ import mimetypes
 import os
 import logging
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from django.conf import settings
 from django.contrib.auth import models as auth_models
@@ -155,6 +156,18 @@ class File(PolymorphicModel, mixins.IconsMixin):
         max_length=40,
         blank=True,
         default='',
+    )
+
+    # BEN-3694: the file's public identifier in download links. Random and unique, unlike the id (anyone can
+    # count through it) and the sha1 (copies, clones and re-uploads share it). Made by save(); it can be
+    # null only for a file saved by code older than the field, until its link is made
+    # (filer.utils.file_uuid), so there is no NOT NULL yet.
+    uuid = models.UUIDField(
+        _("uuid"),
+        null=True,
+        blank=True,
+        unique=True,
+        editable=False,
     )
 
     has_all_mandatory_data = models.BooleanField(
@@ -431,8 +444,35 @@ class File(PolymorphicModel, mixins.IconsMixin):
         if self.folder and self.folder.restricted:
             self.restricted = self.folder.restricted
 
+    @staticmethod
+    def _add_uuid_to_update_fields(kwargs):
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None and 'uuid' not in update_fields:
+            kwargs['update_fields'] = [*update_fields, 'uuid']
+
+    def _fill_uuid_in_database(self, using=None):
+        """The uuid of this (saved) row: the one in the database, made there now if it has none."""
+        from django.db import router
+
+        db = using or self._state.db or router.db_for_write(self.__class__, instance=self)
+        rows = File._base_manager.using(db).filter(pk=self.pk)
+        rows.filter(uuid__isnull=True).update(uuid=uuid4())
+        # a pk given by hand to a row not inserted yet: no row to fill, so a new uuid
+        return rows.values_list('uuid', flat=True).first() or uuid4()
+
     def save(self, *args, **kwargs):
         self.set_restricted_from_folder()
+        # BEN-3694: a new row gets a uuid of its own. That covers a new file, and a copy too (copies set pk
+        # to None and keep the other fields). A uuid left out by .only() is not loaded for this.
+        if self.pk is None:
+            self.uuid = uuid4()
+            self._add_uuid_to_update_fields(kwargs)
+        elif self.__dict__.get('uuid', DEFERRED) is None:
+            # A row saved before the field existed. Another request may have given it its uuid since this
+            # instance was loaded (and published it in a link): fill it only where it is still empty, and
+            # keep whichever value is in the database.
+            self.uuid = self._fill_uuid_in_database(kwargs.get('using'))
+            self._add_uuid_to_update_fields(kwargs)
         # check if this is a subclass of "File" or not and set
         # _file_type_plugin_name
         if self.__class__ == File:
