@@ -1,5 +1,6 @@
 from .clipboardmodels import *  # noqa
 from .filemodels import *  # noqa
+from .fileuuidmodels import *  # noqa
 from .foldermodels import *  # noqa
 from .imagemodels import *  # noqa
 from .thumbnailoptionmodels import *  # noqa
